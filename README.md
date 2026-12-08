@@ -41,15 +41,7 @@ Based on a **21-day measured Antigravity workload** (**112 conversations**, **13
 
 ## Architecture & Lifecycle
 
-```mermaid
-flowchart LR
-    Boot["Antigravity Startup<br/>(1 MCP: traffic-load-mcp)"] --> Catalog["traffic_catalog<br/>(Offline index, 0 spawns)"]
-    Catalog --> Ship["traffic_ship / traffic_call<br/>(Spawn only task MCPs + skills)"]
-    Ship --> Active["Active Task<br/>(checklist: active)"]
-    Active --> Unload["Task Complete / Idle TTL<br/>(Return MCPs to Silo, checklist: siloed)"]
-    Unload -->|"Next Prompt (from_checklist=true)"| Ship
-    Unload -->|"App Quit (stdin EOF / SIGTERM)"| Reset["Reap Child PIDs & Delete Checklist<br/>(Clean Baseline Next Boot)"]
-```
+![Traffic Load MCP Architecture and Lifecycle](./docs/architecture-lifecycle.svg)
 
 See [docs/traffic-load-mcp-architecture.md](./docs/traffic-load-mcp-architecture.md) for the full design specification, registry schema, hook integration (`SessionStart`, `Stop`, `PreInvocation`), and trade-off analysis.
 
