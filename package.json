@@ -1,0 +1,27 @@
+{
+  "name": "traffic-load-mcp",
+  "version": "0.1.0",
+  "description": "Single bootstrap MCP router that loads downstream MCPs and skills on demand per task, returns them to the silo on completion, and resets cleanly on quit.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "traffic-load-mcp": "dist/index.js",
+    "traffic-load": "dist/cli/init.js",
+    "traffic-load-park": "dist/cli/park-skills.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --reporter=verbose",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}
