@@ -3,7 +3,9 @@ import { RegistrySchema, type Registry } from "./types.js";
 
 const EMPTY_REGISTRY: Registry = {
   version: 1,
+  globalExclude: [],
   mcps: {},
+  slices: {},
   bundles: {},
 };
 
@@ -17,7 +19,13 @@ export async function loadRegistry(registryPath: string): Promise<Registry> {
     raw = await fs.readFile(registryPath, "utf8");
   } catch (error) {
     if (isErrnoWithCode(error, "ENOENT")) {
-      return { ...EMPTY_REGISTRY, mcps: {}, bundles: {} };
+      return {
+        ...EMPTY_REGISTRY,
+        globalExclude: [],
+        mcps: {},
+        slices: {},
+        bundles: {},
+      };
     }
     throw error;
   }

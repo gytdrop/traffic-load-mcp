@@ -30,7 +30,7 @@ export function createTrafficServer(broker: TrafficBroker): McpServer {
           .optional()
           .describe("Keyword or capability filter (e.g., 'postgres', 'git')."),
         kind: z
-          .enum(["all", "mcp", "skill", "bundle"])
+          .enum(["all", "mcp", "slice", "skill", "bundle"])
           .optional()
           .describe("Filter by capability kind (default 'all')."),
       },
@@ -185,6 +185,45 @@ export function createTrafficServer(broker: TrafficBroker): McpServer {
           all: args.all,
           returnToSilo: args.return_to_silo,
           clearChecklist: args.clear_checklist,
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "traffic_audit",
+    {
+      description:
+        "Measure tool count, raw schema byte size, and estimated tokens (~bytes/4) for active/cached MCPs and slices, flagging bloat above thresholds.",
+      inputSchema: {
+        mcp: z
+          .string()
+          .optional()
+          .describe("Optional single MCP or slice ID to audit."),
+        max_tools: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Tool count warning threshold (default 15)."),
+        max_bytes: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Raw schema byte warning threshold (default 10240)."),
+        start_if_needed: z
+          .boolean()
+          .optional()
+          .describe("Start the specified `mcp` if not yet cached (default false)."),
+      },
+    },
+    async (args) =>
+      jsonResult(
+        await broker.audit({
+          mcp: args.mcp,
+          maxTools: args.max_tools,
+          maxBytes: args.max_bytes,
+          startIfNeeded: args.start_if_needed,
         }),
       ),
   );

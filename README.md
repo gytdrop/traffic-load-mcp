@@ -86,16 +86,60 @@ Restart Antigravity after applying changes.
 
 ---
 
-## Bootstrap API (6 Tools)
+## Bootstrap API (7 Tools)
 
 | Tool | Purpose |
 | :--- | :--- |
-| `traffic_catalog` | Search parked MCPs, skills, and bundles offline without launching anything. |
-| `traffic_ship` | Spawn requested MCPs in parallel, load parked `SKILL.md`s (with resolved `baseDir`), and update `/tmp/traffic-load/<session>/checklist.json`. Supports `from_checklist=true` and `checklist_mode="merge" \| "replace"`. |
-| `traffic_inspect` | Filter and inspect cached or live tool schemas for a single MCP. |
-| `traffic_call` | Route `tools/call` to a downstream MCP (auto-ships by default if parked), with per-server error isolation. |
+| `traffic_catalog` | Search parked MCPs, virtual slices, skills, and bundles offline without launching anything. |
+| `traffic_ship` | Spawn requested MCPs in parallel, load parked `SKILL.md`s (with resolved `baseDir`), and update `/tmp/traffic-load/<session>/checklist.json`. Supports virtual slices, `from_checklist=true`, and `checklist_mode="merge" \| "replace"`. |
+| `traffic_inspect` | Filter and inspect cached or live tool schemas for a single MCP or virtual slice. |
+| `traffic_call` | Route `tools/call` to a downstream MCP (auto-ships by default if parked), enforcing virtual slice allowlists and `globalExclude` / per-server denylists. |
 | `traffic_status` | Show active MCP PIDs, uptimes, idle timers, loaded skills, and current temp checklist state. |
 | `traffic_unload` | Return active MCPs/skills to the silo (`return_to_silo=true` keeps checklist `"siloed"` for next prompt; `clear_checklist=true` deletes it). |
+| `traffic_audit` | Measure tool counts, raw schema bytes, and estimated tokens (`~bytes / 4`) per MCP/slice, flagging bloat above `max_tools` (15) or `max_bytes` (10 KB). |
+
+---
+
+## Virtual Slicing & Safety Denylists
+
+To prevent monolithic MCPs (e.g., 40+ tools) from flooding context or exposing destructive actions, `registry.json` supports `globalExclude`, per-MCP `include`/`exclude` globs, and virtual `slices`:
+
+```json
+{
+  "version": 1,
+  "globalExclude": ["*_delete*", "*_drop*", "*_destroy*"],
+  "mcps": {
+    "github": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "envRefs": ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+    }
+  },
+  "slices": {
+    "github-read": {
+      "target": "github",
+      "include": ["get_*", "list_*", "search_*"],
+      "summary": "Read-only GitHub slice"
+    }
+  }
+}
+```
+
+Virtual slices share the underlying physical MCP process and enforce allow/deny policies at `traffic_ship`, `traffic_inspect`, **and** `traffic_call` time.
+
+---
+
+## What Can vs. Cannot Be Solved at the Router Layer
+
+| Bottleneck | Solvable by Router? | Mechanism | Hard Limitation / Reality Check |
+| :--- | :---: | :--- | :--- |
+| **Monolithic tool counts** (40+ tools in one MCP) | **Yes** | Virtual Slicing (`include`/`exclude` globs on `tools/list`) | Requires manual slice profiles or consistent upstream tool naming. |
+| **Destructive tool exposure** (`*_delete*`, `*_drop*`) | **Yes** | Regex/glob denylists enforced at `ship`, `inspect`, and `call` | Filters by tool name only; cannot stop a generic `run_sql` tool from running `DROP TABLE`. |
+| **Verbose JSON schemas** | **Two-stage** | `include_tool_schemas: false` by default + `traffic_inspect` | Does not minify/truncate schema prose, avoiding hallucinated tool arguments. |
+| **Child process RAM / boot latency** | **No** | — | Slicing a 50-tool monolith down to 3 tools still spawns the full upstream Node/Python process. |
+| **"God Tools"** (1 tool with a 10 KB schema) | **No** | — | Filtering by tool name cannot shrink a single massive polymorphic `inputSchema`. |
+| **KV / Prompt Cache invalidation** | **Layer A avoids** | Static 6/7-tool top-level surface | Layer A avoids busting the model's tool-prefix cache; mutating top-level `tools/list` mid-session (Layer B `list_changed`) would invalidate prefix caches. |
 
 ---
 

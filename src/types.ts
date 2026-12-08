@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+const FilterFields = {
+  include: z.array(z.string()).default([]),
+  exclude: z.array(z.string()).default([]),
+};
+
 export const StdioMcpEntrySchema = z.object({
   transport: z.literal("stdio"),
   command: z.string().min(1),
@@ -9,6 +14,7 @@ export const StdioMcpEntrySchema = z.object({
   cwd: z.string().optional(),
   tags: z.array(z.string()).default([]),
   summary: z.string().default(""),
+  ...FilterFields,
 });
 
 export const HttpMcpEntrySchema = z.object({
@@ -17,12 +23,21 @@ export const HttpMcpEntrySchema = z.object({
   headers: z.record(z.string()).optional(),
   tags: z.array(z.string()).default([]),
   summary: z.string().default(""),
+  ...FilterFields,
 });
 
 export const McpEntrySchema = z.discriminatedUnion("transport", [
   StdioMcpEntrySchema,
   HttpMcpEntrySchema,
 ]);
+
+export const SliceEntrySchema = z.object({
+  target: z.string().min(1),
+  include: z.array(z.string()).default([]),
+  exclude: z.array(z.string()).default([]),
+  tags: z.array(z.string()).default([]),
+  summary: z.string().default(""),
+});
 
 export const BundleEntrySchema = z.object({
   description: z.string().default(""),
@@ -32,13 +47,16 @@ export const BundleEntrySchema = z.object({
 
 export const RegistrySchema = z.object({
   version: z.number().int().positive().default(1),
+  globalExclude: z.array(z.string()).default([]),
   mcps: z.record(McpEntrySchema).default({}),
+  slices: z.record(SliceEntrySchema).default({}),
   bundles: z.record(BundleEntrySchema).default({}),
 });
 
 export type StdioMcpEntry = z.infer<typeof StdioMcpEntrySchema>;
 export type HttpMcpEntry = z.infer<typeof HttpMcpEntrySchema>;
 export type McpEntry = z.infer<typeof McpEntrySchema>;
+export type SliceEntry = z.infer<typeof SliceEntrySchema>;
 export type BundleEntry = z.infer<typeof BundleEntrySchema>;
 export type Registry = z.infer<typeof RegistrySchema>;
 

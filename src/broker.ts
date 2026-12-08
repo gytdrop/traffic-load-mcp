@@ -11,6 +11,12 @@ import { expandHome } from "./paths.js";
 import { reapPid } from "./process-reaper.js";
 import { loadRegistry } from "./registry.js";
 import { indexParkedSkills, loadSkillPayload } from "./skills.js";
+import {
+  filterToolsByPolicy,
+  isToolAllowed,
+  resolveMcpSlice,
+  type ToolSlicePolicy,
+} from "./slicing.js";
 import type {
   BrokerConfig,
   CachedToolInfo,
@@ -35,10 +41,27 @@ interface ActiveMcpSession {
 
 export interface CatalogItem {
   id: string;
-  kind: "mcp" | "skill" | "bundle";
+  kind: "mcp" | "slice" | "skill" | "bundle";
   summary: string;
   tags: string[];
   loaded: boolean;
+}
+
+export interface AuditRequest {
+  mcp?: string | undefined;
+  maxTools?: number | undefined;
+  maxBytes?: number | undefined;
+  startIfNeeded?: boolean | undefined;
+}
+
+export interface AuditEntry {
+  id: string;
+  targetMcpId: string;
+  rawToolCount: number;
+  exposedToolCount: number;
+  rawBytes: number;
+  estimatedTokens: number;
+  warnings: string[];
 }
 
 export interface ShipRequest {
@@ -89,7 +112,13 @@ export interface UnloadRequest {
  */
 export class TrafficBroker {
   private readonly config: BrokerConfig;
-  private registry: Registry = { version: 1, mcps: {}, bundles: {} };
+  private registry: Registry = {
+    version: 1,
+    globalExclude: [],
+    mcps: {},
+    slices: {},
+    bundles: {},
+  };
   private skillIndex = new Map<string, SkillMetadata>();
   private readonly activeMcps = new Map<string, ActiveMcpSession>();
   private readonly activeSkills = new Map<string, LoadedSkill>();
@@ -113,7 +142,7 @@ export class TrafficBroker {
 
   async catalog(options: {
     query?: string | undefined;
-    kind?: "all" | "mcp" | "skill" | "bundle" | undefined;
+    kind?: "all" | "mcp" | "slice" | "skill" | "bundle" | undefined;
   }): Promise<CatalogItem[]> {
     await this.refreshCatalog();
     const filter = (options.query ?? "").trim().toLowerCase();
@@ -129,6 +158,20 @@ export class TrafficBroker {
             summary: entry.summary,
             tags: entry.tags,
             loaded: this.activeMcps.has(id),
+          });
+        }
+      }
+    }
+
+    if (kind === "all" || kind === "slice") {
+      for (const [id, slice] of Object.entries(this.registry.slices)) {
+        if (matchesFilter(filter, id, slice.summary, slice.tags)) {
+          items.push({
+            id,
+            kind: "slice",
+            summary: slice.summary || `Slice of ${slice.target}`,
+            tags: slice.tags,
+            loaded: this.activeMcps.has(slice.target),
           });
         }
       }
@@ -171,28 +214,56 @@ export class TrafficBroker {
     const resolved = await this.resolveTargets(request);
     const errors: Record<string, string> = {};
 
+    const policies = new Map<string, ToolSlicePolicy>();
+    const physicalTargets = new Set<string>();
+    for (const id of resolved.mcps) {
+      const policy = resolveMcpSlice(this.registry, id);
+      if (!policy) {
+        errors[id] = `Unknown MCP server or slice in registry: ${id}`;
+        continue;
+      }
+      policies.set(id, policy);
+      physicalTargets.add(policy.targetMcpId);
+    }
+
+    const physicalList = Array.from(physicalTargets);
     const mcpResults = await Promise.allSettled(
-      resolved.mcps.map((mcpId) => this.ensureMcpStarted(mcpId)),
+      physicalList.map((targetId) => this.ensureMcpStarted(targetId)),
     );
 
-    const shippedMcps: ShipResult["shippedMcps"] = [];
-    for (let i = 0; i < resolved.mcps.length; i++) {
-      const mcpId = resolved.mcps[i];
+    const physicalSessions = new Map<string, ActiveMcpSession>();
+    const physicalErrors = new Map<string, string>();
+    for (let i = 0; i < physicalList.length; i++) {
+      const targetId = physicalList[i];
       const outcome = mcpResults[i];
-      if (!mcpId || !outcome) {
+      if (!targetId || !outcome) {
         continue;
       }
       if (outcome.status === "fulfilled") {
-        const tools = formatTools(
-          outcome.value.tools,
-          request.includeToolSchemas ?? false,
-        );
-        shippedMcps.push({ id: mcpId, tools });
+        physicalSessions.set(targetId, outcome.value);
       } else {
-        errors[mcpId] =
+        physicalErrors.set(
+          targetId,
           outcome.reason instanceof Error
             ? outcome.reason.message
-            : String(outcome.reason);
+            : String(outcome.reason),
+        );
+      }
+    }
+
+    const shippedMcps: ShipResult["shippedMcps"] = [];
+    for (const [requestedId, policy] of policies.entries()) {
+      const session = physicalSessions.get(policy.targetMcpId);
+      if (session) {
+        const slicedTools = filterToolsByPolicy(session.tools, policy);
+        const tools = formatTools(
+          slicedTools,
+          request.includeToolSchemas ?? false,
+        );
+        shippedMcps.push({ id: requestedId, tools });
+      } else {
+        errors[requestedId] =
+          physicalErrors.get(policy.targetMcpId) ?? "Failed to start MCP";
       }
     }
 
@@ -222,25 +293,28 @@ export class TrafficBroker {
     active: boolean;
     tools: CachedToolInfo[];
   }> {
-    let tools = this.activeMcps.get(request.mcp)?.tools ??
-      this.cachedTools.get(request.mcp);
+    await this.refreshCatalog();
+    const policy = resolveMcpSlice(this.registry, request.mcp);
+    if (!policy) {
+      throw new Error(`Unknown MCP server or slice in registry: ${request.mcp}`);
+    }
+
+    let tools =
+      this.activeMcps.get(policy.targetMcpId)?.tools ??
+      this.cachedTools.get(policy.targetMcpId);
 
     if (!tools && request.startIfNeeded) {
-      await this.refreshCatalog();
-      const session = await this.ensureMcpStarted(request.mcp);
+      const session = await this.ensureMcpStarted(policy.targetMcpId);
       tools = session.tools;
     }
 
     if (!tools) {
-      const entry = this.registry.mcps[request.mcp];
-      if (!entry) {
-        throw new Error(`Unknown MCP server in registry: ${request.mcp}`);
-      }
       return { mcp: request.mcp, active: false, tools: [] };
     }
 
+    const sliced = filterToolsByPolicy(tools, policy);
     const filter = (request.filter ?? "").trim().toLowerCase();
-    const filtered = tools.filter(
+    const filtered = sliced.filter(
       (tool) =>
         !filter ||
         tool.name.toLowerCase().includes(filter) ||
@@ -249,21 +323,31 @@ export class TrafficBroker {
 
     return {
       mcp: request.mcp,
-      active: this.activeMcps.has(request.mcp),
+      active: this.activeMcps.has(policy.targetMcpId),
       tools: formatTools(filtered, request.includeSchemas ?? false),
     };
   }
 
   async call(request: CallRequest): Promise<unknown> {
-    let session = this.activeMcps.get(request.mcp);
+    await this.refreshCatalog();
+    const policy = resolveMcpSlice(this.registry, request.mcp);
+    if (!policy) {
+      throw new Error(`Unknown MCP server or slice in registry: ${request.mcp}`);
+    }
+    if (!isToolAllowed(request.tool, policy)) {
+      throw new Error(
+        `Tool "${request.tool}" is blocked by slice/denylist policy for "${request.mcp}".`,
+      );
+    }
+
+    let session = this.activeMcps.get(policy.targetMcpId);
     if (!session) {
       if (request.autoShip === false) {
         throw new Error(
           `MCP "${request.mcp}" is in the silo. Call traffic_ship first.`,
         );
       }
-      await this.refreshCatalog();
-      session = await this.ensureMcpStarted(request.mcp);
+      session = await this.ensureMcpStarted(policy.targetMcpId);
       await this.persistChecklist(
         "active",
         { mcps: [request.mcp], skills: [], bundles: [] },
@@ -283,6 +367,75 @@ export class TrafficBroker {
     );
     this.touchSession(session);
     return result;
+  }
+
+  async audit(request: AuditRequest = {}): Promise<{
+    thresholds: { maxTools: number; maxBytes: number };
+    entries: AuditEntry[];
+    uninspected: string[];
+  }> {
+    await this.refreshCatalog();
+    const maxTools = request.maxTools ?? 15;
+    const maxBytes = request.maxBytes ?? 10240;
+
+    const targetIds = request.mcp
+      ? [request.mcp]
+      : [
+          ...Object.keys(this.registry.mcps),
+          ...Object.keys(this.registry.slices),
+        ];
+
+    const entries: AuditEntry[] = [];
+    const uninspected: string[] = [];
+
+    for (const id of targetIds) {
+      const policy = resolveMcpSlice(this.registry, id);
+      if (!policy) {
+        continue;
+      }
+
+      let tools =
+        this.activeMcps.get(policy.targetMcpId)?.tools ??
+        this.cachedTools.get(policy.targetMcpId);
+
+      if (!tools && request.mcp && request.startIfNeeded) {
+        const session = await this.ensureMcpStarted(policy.targetMcpId);
+        tools = session.tools;
+      }
+
+      if (!tools) {
+        uninspected.push(id);
+        continue;
+      }
+
+      const exposed = filterToolsByPolicy(tools, policy);
+      const rawBytes = Buffer.byteLength(JSON.stringify(exposed), "utf8");
+      const estimatedTokens = Math.ceil(rawBytes / 4);
+      const warnings: string[] = [];
+
+      if (exposed.length > maxTools) {
+        warnings.push(
+          `Tool count (${exposed.length}) exceeds ${maxTools}; consider slicing into virtual profiles.`,
+        );
+      }
+      if (rawBytes > maxBytes) {
+        warnings.push(
+          `Schema size (${rawBytes} B) exceeds ${maxBytes} B; consider slicing or keeping include_tool_schemas=false.`,
+        );
+      }
+
+      entries.push({
+        id,
+        targetMcpId: policy.targetMcpId,
+        rawToolCount: tools.length,
+        exposedToolCount: exposed.length,
+        rawBytes,
+        estimatedTokens,
+        warnings,
+      });
+    }
+
+    return { thresholds: { maxTools, maxBytes }, entries, uninspected };
   }
 
   async status(): Promise<{
