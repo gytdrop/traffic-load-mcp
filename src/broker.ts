@@ -1,3 +1,4 @@
+import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -17,6 +18,14 @@ import {
   resolveMcpSlice,
   type ToolSlicePolicy,
 } from "./slicing.js";
+import {
+  loadTelemetry,
+  recordHit,
+  recordMiss,
+  saveTelemetry,
+  summarizeTelemetry,
+  type TelemetryStore,
+} from "./telemetry.js";
 import type {
   BrokerConfig,
   CachedToolInfo,
@@ -52,6 +61,7 @@ export interface AuditRequest {
   maxTools?: number | undefined;
   maxBytes?: number | undefined;
   startIfNeeded?: boolean | undefined;
+  promoteMinMisses?: number | undefined;
 }
 
 export interface AuditEntry {
@@ -123,15 +133,22 @@ export class TrafficBroker {
   private readonly activeMcps = new Map<string, ActiveMcpSession>();
   private readonly activeSkills = new Map<string, LoadedSkill>();
   private readonly cachedTools = new Map<string, CachedToolInfo[]>();
+  private telemetry: TelemetryStore = { version: 1, targets: {} };
+  private readonly telemetryPath: string;
   private shuttingDown = false;
 
   constructor(config: BrokerConfig) {
     this.config = config;
+    this.telemetryPath = path.join(
+      path.dirname(config.registryPath),
+      "telemetry.json",
+    );
   }
 
   /** Load offline catalog metadata and sweep crashed prior runtime dirs. */
   async initialize(): Promise<void> {
     await sweepStaleRuntimeDirs(this.config.runtimeDir, this.config.sessionId);
+    this.telemetry = await loadTelemetry(this.telemetryPath);
     await this.refreshCatalog();
   }
 
@@ -303,9 +320,16 @@ export class TrafficBroker {
       this.activeMcps.get(policy.targetMcpId)?.tools ??
       this.cachedTools.get(policy.targetMcpId);
 
-    if (!tools && request.startIfNeeded) {
-      const session = await this.ensureMcpStarted(policy.targetMcpId);
-      tools = session.tools;
+    if (!tools) {
+      recordMiss(this.telemetry, request.mcp, "mcp", "inspect_uncached");
+      await saveTelemetry(this.telemetryPath, this.telemetry);
+      if (request.startIfNeeded) {
+        const session = await this.ensureMcpStarted(policy.targetMcpId);
+        tools = session.tools;
+      }
+    } else {
+      recordHit(this.telemetry, request.mcp, "mcp");
+      await saveTelemetry(this.telemetryPath, this.telemetry);
     }
 
     if (!tools) {
@@ -343,16 +367,28 @@ export class TrafficBroker {
     let session = this.activeMcps.get(policy.targetMcpId);
     if (!session) {
       if (request.autoShip === false) {
+        recordMiss(
+          this.telemetry,
+          request.mcp,
+          "mcp",
+          "call_unshipped_blocked",
+        );
+        await saveTelemetry(this.telemetryPath, this.telemetry);
         throw new Error(
           `MCP "${request.mcp}" is in the silo. Call traffic_ship first.`,
         );
       }
+      recordMiss(this.telemetry, request.mcp, "mcp", "call_unshipped_autoship");
+      await saveTelemetry(this.telemetryPath, this.telemetry);
       session = await this.ensureMcpStarted(policy.targetMcpId);
       await this.persistChecklist(
         "active",
         { mcps: [request.mcp], skills: [], bundles: [] },
         "merge",
       );
+    } else {
+      recordHit(this.telemetry, request.mcp, "mcp");
+      await saveTelemetry(this.telemetryPath, this.telemetry);
     }
 
     this.touchSession(session);
@@ -373,6 +409,7 @@ export class TrafficBroker {
     thresholds: { maxTools: number; maxBytes: number };
     entries: AuditEntry[];
     uninspected: string[];
+    telemetry: ReturnType<typeof summarizeTelemetry>;
   }> {
     await this.refreshCatalog();
     const maxTools = request.maxTools ?? 15;
@@ -435,7 +472,15 @@ export class TrafficBroker {
       });
     }
 
-    return { thresholds: { maxTools, maxBytes }, entries, uninspected };
+    return {
+      thresholds: { maxTools, maxBytes },
+      entries,
+      uninspected,
+      telemetry: summarizeTelemetry(
+        this.telemetry,
+        request.promoteMinMisses ?? 3,
+      ),
+    };
   }
 
   async status(): Promise<{

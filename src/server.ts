@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { TrafficBroker } from "./broker.js";
 import { resolveBrokerConfig } from "./paths.js";
+import { syncSilo } from "./sync.js";
 import type { BrokerConfig } from "./types.js";
 
 function jsonResult(payload: unknown): {
@@ -193,7 +194,7 @@ export function createTrafficServer(broker: TrafficBroker): McpServer {
     "traffic_audit",
     {
       description:
-        "Measure tool count, raw schema byte size, and estimated tokens (~bytes/4) for active/cached MCPs and slices, flagging bloat above thresholds.",
+        "Measure tool count, raw schema byte size, estimated tokens (~bytes/4), and miss-rate telemetry (offline requests) per MCP/slice with promotion recommendations.",
       inputSchema: {
         mcp: z
           .string()
@@ -215,6 +216,12 @@ export function createTrafficServer(broker: TrafficBroker): McpServer {
           .boolean()
           .optional()
           .describe("Start the specified `mcp` if not yet cached (default false)."),
+        promote_min_misses: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Minimum offline misses to flag a promotion candidate (default 3)."),
       },
     },
     async (args) =>
@@ -224,6 +231,7 @@ export function createTrafficServer(broker: TrafficBroker): McpServer {
           maxTools: args.max_tools,
           maxBytes: args.max_bytes,
           startIfNeeded: args.start_if_needed,
+          promoteMinMisses: args.promote_min_misses,
         }),
       ),
   );
@@ -235,6 +243,17 @@ export async function startStdioServer(
   overrides: Partial<BrokerConfig> = {},
 ): Promise<TrafficBroker> {
   const config = resolveBrokerConfig(overrides);
+  if (
+    process.env.TRAFFIC_AUTO_PARK !== "false" &&
+    !overrides.registryPath &&
+    !overrides.skillsDir
+  ) {
+    await syncSilo({
+      registryPath: config.registryPath,
+      parkedSkillsDir: config.skillsDir,
+      apply: true,
+    });
+  }
   const broker = new TrafficBroker(config);
   await broker.initialize();
 

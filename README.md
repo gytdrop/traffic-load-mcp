@@ -96,7 +96,7 @@ Restart Antigravity after applying changes.
 | `traffic_call` | Route `tools/call` to a downstream MCP (auto-ships by default if parked), enforcing virtual slice allowlists and `globalExclude` / per-server denylists. |
 | `traffic_status` | Show active MCP PIDs, uptimes, idle timers, loaded skills, and current temp checklist state. |
 | `traffic_unload` | Return active MCPs/skills to the silo (`return_to_silo=true` keeps checklist `"siloed"` for next prompt; `clear_checklist=true` deletes it). |
-| `traffic_audit` | Measure tool counts, raw schema bytes, and estimated tokens (`~bytes / 4`) per MCP/slice, flagging bloat above `max_tools` (15) or `max_bytes` (10 KB). |
+| `traffic_audit` | Measure tool counts, raw schema bytes, estimated tokens (`~bytes / 4`), and persistent miss-rate telemetry (`totalMisses`, `overallMissRate`, `promotionCandidates`) per MCP/slice. |
 
 ---
 
